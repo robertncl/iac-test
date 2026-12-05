@@ -1,0 +1,134 @@
+# CI/CD for everything under deployments/.
+#
+#   Pull request to master  -> plan the changed deployments against every environment (read-only identity)
+#   Push to master          -> apply changed deployments to dev, then prod (prod waits for environment approval)
+#   Manual run              -> plan or apply one deployment (or all) to one environment
+name: deploy
+
+on:
+  pull_request:
+    branches: [master]
+    paths:
+      - "deployments/**"
+      - ".github/workflows/deploy.yml"
+      - ".github/workflows/_terraform.yml"
+  push:
+    branches: [master]
+    paths:
+      - "deployments/**"
+      - ".github/workflows/deploy.yml"
+      - ".github/workflows/_terraform.yml"
+  workflow_dispatch:
+    inputs:
+      deployment:
+        description: Deployment folder under deployments/, or "all"
+        type: string
+        default: all
+      environment:
+        description: Target environment
+        type: choice
+        options: [dev, prod]
+        default: dev
+      action:
+        description: plan (read-only) or apply
+        type: choice
+        options: [plan, apply]
+        default: plan
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  discover:
+    name: discover deployments
+    runs-on: ubuntu-latest
+    outputs:
+      deployments: ${{ steps.list.outputs.deployments }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: list
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_DEPLOYMENT: ${{ inputs.deployment }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          all=$(find deployments -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
+
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            if [ "$INPUT_DEPLOYMENT" = "all" ]; then
+              selected="$all"
+            elif echo "$all" | grep -qx -- "$INPUT_DEPLOYMENT"; then
+              selected="$INPUT_DEPLOYMENT"
+            else
+              echo "::error::Unknown deployment '$INPUT_DEPLOYMENT'. Valid: $(echo $all)"; exit 1
+            fi
+          else
+            # Changes to the pipeline itself, or a diff that cannot be computed, re-run everything.
+            if changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" 2>/dev/null) \
+               && ! echo "$changed" | grep -q '^\.github/workflows/'; then
+              selected=$(echo "$changed" | sed -n 's#^deployments/\([^/]*\)/.*#\1#p' | sort -u | grep -Fx -f <(echo "$all") || true)
+            else
+              selected="$all"
+            fi
+          fi
+
+          json=$(printf '%s\n' $selected | jq -R 'select(length > 0)' | jq -sc .)
+          echo "Selected deployments: $json"
+          echo "deployments=$json" >> "$GITHUB_OUTPUT"
+
+  plan:
+    needs: discover
+    if: >-
+      needs.discover.outputs.deployments != '[]' &&
+      (github.event_name == 'pull_request' ||
+       (github.event_name == 'workflow_dispatch' && inputs.action == 'plan'))
+    strategy:
+      fail-fast: false
+      matrix:
+        deployment: ${{ fromJSON(needs.discover.outputs.deployments) }}
+        environment: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', inputs.environment)) || fromJSON('["dev","prod"]') }}
+    uses: ./.github/workflows/_terraform.yml
+    with:
+      deployment: ${{ matrix.deployment }}
+      environment: ${{ matrix.environment }}
+      mode: plan
+
+  apply-dev:
+    needs: discover
+    if: >-
+      needs.discover.outputs.deployments != '[]' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'workflow_dispatch' && inputs.action == 'apply' && inputs.environment == 'dev'))
+    strategy:
+      fail-fast: false
+      matrix:
+        deployment: ${{ fromJSON(needs.discover.outputs.deployments) }}
+    uses: ./.github/workflows/_terraform.yml
+    with:
+      deployment: ${{ matrix.deployment }}
+      environment: dev
+      mode: apply
+
+  apply-prod:
+    needs: [discover, apply-dev]
+    # Runs after a successful dev rollout, or directly for a manual prod apply.
+    # The "prod" GitHub environment should require reviewers, which pauses this job until approved.
+    if: >-
+      !cancelled() &&
+      needs.discover.outputs.deployments != '[]' &&
+      ((github.event_name == 'push' && needs.apply-dev.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && inputs.action == 'apply' && inputs.environment == 'prod'))
+    strategy:
+      fail-fast: false
+      matrix:
+        deployment: ${{ fromJSON(needs.discover.outputs.deployments) }}
+    uses: ./.github/workflows/_terraform.yml
+    with:
+      deployment: ${{ matrix.deployment }}
+      environment: prod
+      mode: apply
