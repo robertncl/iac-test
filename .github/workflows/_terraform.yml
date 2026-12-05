@@ -1,0 +1,151 @@
+# Reusable workflow: runs one deployment against one environment.
+#
+# Authentication is OIDC workload identity federation. GitHub issues a
+# short-lived token, Entra ID exchanges it for an Azure token for a
+# user-assigned managed identity, and no secret is stored anywhere.
+#
+#   mode=plan   No GitHub environment. Uses the read-only plan identity
+#               (repo variable AZURE_PLAN_CLIENT_ID). The token subject is
+#               repo:<owner>/<repo>:pull_request or ...:ref:refs/heads/<default>.
+#   mode=apply  Runs in the GitHub environment <environment>. Uses that
+#               environment's AZURE_CLIENT_ID. The token subject is
+#               repo:<owner>/<repo>:environment:<environment>.
+name: terraform-run
+
+on:
+  workflow_call:
+    inputs:
+      deployment:
+        description: Folder name under deployments/
+        type: string
+        required: true
+      environment:
+        description: Target environment (dev, prod, ...)
+        type: string
+        required: true
+      mode:
+        description: plan or apply
+        type: string
+        required: true
+
+permissions:
+  id-token: write # required to request the OIDC token
+  contents: read
+
+env:
+  TF_VERSION: "1.12.2"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  ARM_USE_OIDC: "true"
+  ARM_USE_AZUREAD: "true"
+  ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+  VAR_FILE: environments/${{ inputs.environment }}.tfvars
+
+jobs:
+  plan:
+    name: plan ${{ inputs.deployment }} (${{ inputs.environment }})
+    if: inputs.mode == 'plan'
+    runs-on: ubuntu-latest
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_PLAN_CLIENT_ID }}
+    defaults:
+      run:
+        working-directory: deployments/${{ inputs.deployment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Check required variables
+        run: |
+          missing=0
+          for v in ARM_CLIENT_ID ARM_TENANT_ID ARM_SUBSCRIPTION_ID TFSTATE_RESOURCE_GROUP TFSTATE_STORAGE_ACCOUNT; do
+            [ -n "${!v}" ] || { echo "::error::$v is empty. Set the GitHub variable (see docs/azure-permissions-setup.md)."; missing=1; }
+          done
+          exit $missing
+        env:
+          TFSTATE_RESOURCE_GROUP: ${{ vars.TFSTATE_RESOURCE_GROUP }}
+          TFSTATE_STORAGE_ACCOUNT: ${{ vars.TFSTATE_STORAGE_ACCOUNT }}
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive
+
+      - name: terraform init
+        run: |
+          terraform init \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate-${{ inputs.environment }}" \
+            -backend-config="key=${{ inputs.deployment }}.tfstate"
+
+      - name: terraform validate
+        run: terraform validate
+
+      - name: terraform plan
+        run: |
+          terraform plan -var-file="$VAR_FILE" -lock-timeout=5m -out=tfplan
+          {
+            echo "### Plan: \`${{ inputs.deployment }}\` → \`${{ inputs.environment }}\`"
+            echo '```'
+            terraform show -no-color tfplan | tail -c 60000
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apply:
+    name: apply ${{ inputs.deployment }} (${{ inputs.environment }})
+    if: inputs.mode == 'apply'
+    runs-on: ubuntu-latest
+    # Ties the OIDC subject to the environment and enforces its protection rules
+    # (required reviewers, allowed branches) before Azure credentials are issued.
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: tfstate-${{ inputs.environment }}-${{ inputs.deployment }}
+      cancel-in-progress: false
+    env:
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+    defaults:
+      run:
+        working-directory: deployments/${{ inputs.deployment }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Check required variables
+        run: |
+          missing=0
+          for v in ARM_CLIENT_ID ARM_TENANT_ID ARM_SUBSCRIPTION_ID TFSTATE_RESOURCE_GROUP TFSTATE_STORAGE_ACCOUNT; do
+            [ -n "${!v}" ] || { echo "::error::$v is empty. Set the GitHub variable (see docs/azure-permissions-setup.md)."; missing=1; }
+          done
+          exit $missing
+        env:
+          TFSTATE_RESOURCE_GROUP: ${{ vars.TFSTATE_RESOURCE_GROUP }}
+          TFSTATE_STORAGE_ACCOUNT: ${{ vars.TFSTATE_STORAGE_ACCOUNT }}
+
+      - name: terraform init
+        run: |
+          terraform init \
+            -backend-config="resource_group_name=${{ vars.TFSTATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ vars.TFSTATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate-${{ inputs.environment }}" \
+            -backend-config="key=${{ inputs.deployment }}.tfstate"
+
+      - name: terraform plan
+        run: terraform plan -var-file="$VAR_FILE" -lock-timeout=5m -out=tfplan
+
+      - name: terraform apply
+        run: |
+          terraform apply -lock-timeout=5m -auto-approve tfplan
+          {
+            echo "### Applied: \`${{ inputs.deployment }}\` → \`${{ inputs.environment }}\`"
+            echo '```'
+            terraform output -no-color
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
