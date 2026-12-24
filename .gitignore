@@ -16,3 +16,14 @@ terraform.rc
 
 # Real values are never committed; only *.tfvars.example and environments/*.tfvars (non-secret)
 bootstrap/terraform.tfvars
+
+# Same rule for the Alibaba Cloud bootstrap (one file per environment)
+alicloud/bootstrap/*.tfvars
+terraform.tfstate.d/
+
+# Apps
+__pycache__/
+.pytest_cache/
+.venv/
+node_modules/
+apps/**/out/

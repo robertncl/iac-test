@@ -1,4 +1,4 @@
-# CI/CD for everything under deployments/.
+# CI/CD for everything under deployments/ (Azure). Alibaba Cloud has its own pipeline: deploy-alicloud.yml.
 #
 #   Pull request to master  -> plan the changed deployments against every environment (read-only identity)
 #   Push to master          -> apply changed deployments to dev, then prod (prod waits for environment approval)
@@ -10,12 +10,16 @@ on:
     branches: [master]
     paths:
       - "deployments/**"
+      - "apps/**"
+      - ".github/scripts/**"
       - ".github/workflows/deploy.yml"
       - ".github/workflows/_terraform.yml"
   push:
     branches: [master]
     paths:
       - "deployments/**"
+      - "apps/**"
+      - ".github/scripts/**"
       - ".github/workflows/deploy.yml"
       - ".github/workflows/_terraform.yml"
   workflow_dispatch:
@@ -57,27 +61,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          all=$(find deployments -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
-
-          if [ "$EVENT" = "workflow_dispatch" ]; then
-            if [ "$INPUT_DEPLOYMENT" = "all" ]; then
-              selected="$all"
-            elif echo "$all" | grep -qx -- "$INPUT_DEPLOYMENT"; then
-              selected="$INPUT_DEPLOYMENT"
-            else
-              echo "::error::Unknown deployment '$INPUT_DEPLOYMENT'. Valid: $(echo $all)"; exit 1
-            fi
-          else
-            # Changes to the pipeline itself, or a diff that cannot be computed, re-run everything.
-            if changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA" 2>/dev/null) \
-               && ! echo "$changed" | grep -q '^\.github/workflows/'; then
-              selected=$(echo "$changed" | sed -n 's#^deployments/\([^/]*\)/.*#\1#p' | sort -u | grep -Fx -f <(echo "$all") || true)
-            else
-              selected="$all"
-            fi
-          fi
-
-          json=$(printf '%s\n' $selected | jq -R 'select(length > 0)' | jq -sc .)
+          json=$(.github/scripts/discover.sh deployments)
           echo "Selected deployments: $json"
           echo "deployments=$json" >> "$GITHUB_OUTPUT"
 
@@ -113,6 +97,7 @@ jobs:
       deployment: ${{ matrix.deployment }}
       environment: dev
       mode: apply
+    secrets: inherit # CLAIMS_API_KEY
 
   apply-prod:
     needs: [discover, apply-dev]
@@ -132,3 +117,4 @@ jobs:
       deployment: ${{ matrix.deployment }}
       environment: prod
       mode: apply
+    secrets: inherit # CLAIMS_API_KEY

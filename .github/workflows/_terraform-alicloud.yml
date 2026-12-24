@@ -1,0 +1,162 @@
+# Reusable workflow: runs one Alibaba Cloud deployment against one environment.
+#
+# Sign-in is OIDC, as for Azure. GitHub issues a short-lived token, RAM exchanges
+# it for temporary credentials, and no access key is stored anywhere.
+#
+#   mode=plan   Role <project>-plan (read-only)
+#   mode=apply  Role <project>-deploy, only from the GitHub environment <environment>
+name: terraform-run-alicloud
+
+on:
+  workflow_call:
+    inputs:
+      deployment:
+        description: Folder name under alicloud/deployments/
+        type: string
+        required: true
+      environment:
+        description: Target environment (dev, prod, ...)
+        type: string
+        required: true
+      mode:
+        description: plan or apply
+        type: string
+        required: true
+
+permissions:
+  id-token: write # required to request the OIDC token
+  contents: read
+
+env:
+  TF_VERSION: "1.12.2"
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  PROJECT: iactest
+  ENVIRONMENT: ${{ inputs.environment }}
+  # One account per environment, so these are looked up by name, for example ALICLOUD_ACCOUNT_ID_DEV.
+  ACCOUNT_ID: ${{ vars[format('ALICLOUD_ACCOUNT_ID_{0}', inputs.environment)] }}
+  REGISTRY: ${{ vars[format('ALICLOUD_REGISTRY_{0}', inputs.environment)] }}
+  ALIBABA_CLOUD_REGION: ${{ vars.ALICLOUD_REGION || 'ap-southeast-1' }}
+  VAR_FILE: environments/${{ inputs.environment }}.tfvars
+
+jobs:
+  plan:
+    name: plan ${{ inputs.deployment }} (${{ inputs.environment }})
+    if: inputs.mode == 'plan'
+    runs-on: ubuntu-latest
+    env:
+      # Plans never see the real key, so they always show the claims secret as changed.
+      TF_VAR_api_key: plan-only-placeholder-not-a-real-key
+    defaults:
+      run:
+        working-directory: alicloud/deployments/${{ inputs.deployment }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Check required variables
+        run: |
+          missing=0
+          for v in ACCOUNT_ID REGISTRY; do
+            [ -n "${!v}" ] || { echo "::error::ALICLOUD_${v}_${ENVIRONMENT^^} is empty. Set the GitHub variable (see docs/alicloud-setup.md)."; missing=1; }
+          done
+          exit $missing
+
+      - uses: aliyun/configure-aliyun-credentials-action@1e5248c8d5d93a8781ac344a68e19a43341e79e6 # v1.1.0
+        id: login
+        with:
+          role-to-assume: acs:ram::${{ env.ACCOUNT_ID }}:role/${{ env.PROJECT }}-plan
+          oidc-provider-arn: acs:ram::${{ env.ACCOUNT_ID }}:oidc-provider/github-actions
+          role-session-expiration: 3600
+
+      - name: terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=${PROJECT}-tfstate-${ENVIRONMENT}-${ACCOUNT_ID}" \
+            -backend-config="key=${{ inputs.deployment }}.tfstate" \
+            -backend-config="region=${ALIBABA_CLOUD_REGION}" \
+            -backend-config="tablestore_endpoint=https://tf${PROJECT}${ENVIRONMENT}.${ALIBABA_CLOUD_REGION}.ots.aliyuncs.com"
+
+      - name: terraform plan
+        run: |
+          terraform plan -var-file="$VAR_FILE" -lock-timeout=5m -out=tfplan
+          {
+            echo "### Alibaba Cloud plan: \`${{ inputs.deployment }}\` → \`${{ inputs.environment }}\`"
+            echo '```'
+            terraform show -no-color tfplan | tail -c 60000
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apply:
+    name: apply ${{ inputs.deployment }} (${{ inputs.environment }})
+    if: inputs.mode == 'apply'
+    runs-on: ubuntu-latest
+    # Same approval rules as Azure: the environment gates who can get the deploy role.
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: tfstate-alicloud-${{ inputs.environment }}-${{ inputs.deployment }}
+      cancel-in-progress: false
+    env:
+      TF_VAR_api_key: ${{ secrets.CLAIMS_API_KEY }} # used by claims-api only
+    defaults:
+      run:
+        working-directory: alicloud/deployments/${{ inputs.deployment }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Check required variables
+        run: |
+          missing=0
+          for v in ACCOUNT_ID REGISTRY; do
+            [ -n "${!v}" ] || { echo "::error::ALICLOUD_${v}_${ENVIRONMENT^^} is empty. Set the GitHub variable (see docs/alicloud-setup.md)."; missing=1; }
+          done
+          exit $missing
+
+      - uses: aliyun/configure-aliyun-credentials-action@1e5248c8d5d93a8781ac344a68e19a43341e79e6 # v1.1.0
+        id: login
+        with:
+          role-to-assume: acs:ram::${{ env.ACCOUNT_ID }}:role/${{ env.PROJECT }}-deploy
+          oidc-provider-arn: acs:ram::${{ env.ACCOUNT_ID }}:oidc-provider/github-actions
+          role-session-expiration: 3600
+
+      - uses: aliyun/acr-login@1840dbaffb41a83ec8ce19d5c1088e8776eb9bc3 # v2.0.3
+        with:
+          login-server: https://${{ env.REGISTRY }}
+          region-id: ${{ env.ALIBABA_CLOUD_REGION }}
+          access-key-id: ${{ steps.login.outputs.aliyun-access-key-id }}
+          access-key-secret: ${{ steps.login.outputs.aliyun-access-key-secret }}
+          security-token: ${{ steps.login.outputs.aliyun-security-token }}
+
+      - name: Publish the app image
+        working-directory: .
+        run: .github/scripts/publish-image.sh "${{ inputs.deployment }}" "${REGISTRY}/${PROJECT}-${ENVIRONMENT}"
+
+      - name: terraform init
+        run: |
+          terraform init \
+            -backend-config="bucket=${PROJECT}-tfstate-${ENVIRONMENT}-${ACCOUNT_ID}" \
+            -backend-config="key=${{ inputs.deployment }}.tfstate" \
+            -backend-config="region=${ALIBABA_CLOUD_REGION}" \
+            -backend-config="tablestore_endpoint=https://tf${PROJECT}${ENVIRONMENT}.${ALIBABA_CLOUD_REGION}.ots.aliyuncs.com"
+
+      - name: terraform plan
+        run: terraform plan -var-file="$VAR_FILE" -lock-timeout=5m -out=tfplan
+
+      - name: terraform apply
+        run: |
+          terraform apply -lock-timeout=5m -auto-approve tfplan
+          {
+            echo "### Applied on Alibaba Cloud: \`${{ inputs.deployment }}\` → \`${{ inputs.environment }}\`"
+            echo '```'
+            terraform output -no-color
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

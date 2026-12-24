@@ -1,0 +1,56 @@
+# Local demo of all three apps, with the claims API running as in the two-cloud setup:
+#   claims-api          primary (Azure)
+#   claims-api-standby  read-only standby with its own database (Alibaba Cloud)
+#
+#   docker compose -f apps/docker-compose.yml up --build -d
+#   apps/smoke-test.sh
+name: insurance-demo
+
+x-db: &db
+  image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+  environment: { POSTGRES_USER: claims, POSTGRES_PASSWORD: local-only, POSTGRES_DB: claims }
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U claims -h 127.0.0.1"]
+    interval: 2s
+    retries: 30
+
+x-claims-env: &claims-env
+  API_KEY: local-demo-key # local only
+  DB_USER: claims
+  DB_PASSWORD: local-only
+  DB_SSLMODE: disable
+
+services:
+  quote-portal:
+    build: quote-portal
+    ports: ["127.0.0.1:18080:8080"]
+
+  claims-api:
+    build: claims-api
+    ports: ["127.0.0.1:18081:8080"]
+    environment: { <<: *claims-env, ROLE: primary, DB_HOST: db }
+    depends_on:
+      db: { condition: service_healthy }
+
+  claims-api-standby:
+    build: claims-api
+    ports: ["127.0.0.1:18082:8080"]
+    environment:
+      <<: *claims-env
+      ROLE: ${STANDBY_ROLE:-standby} # STANDBY_ROLE=primary promotes it
+      DB_HOST: db-standby
+      PEER_URL: http://claims-api:8080
+    depends_on:
+      db-standby: { condition: service_healthy }
+
+  # Runs once, prints a summary and exits.
+  policy-renewals:
+    build: policy-renewals
+    environment: { OUTPUT_DIR: /tmp/out }
+
+  db:
+    <<: *db
+    ports: ["127.0.0.1:15432:5432"]
+
+  db-standby:
+    <<: *db

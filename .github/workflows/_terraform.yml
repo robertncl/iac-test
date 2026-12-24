@@ -49,6 +49,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       ARM_CLIENT_ID: ${{ vars.AZURE_PLAN_CLIENT_ID }}
+      # Plans never see the real key, so they always show the claims secret as changed.
+      TF_VAR_api_key: plan-only-placeholder-not-a-real-key
     defaults:
       run:
         working-directory: deployments/${{ inputs.deployment }}
@@ -107,6 +109,7 @@ jobs:
       cancel-in-progress: false
     env:
       ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      TF_VAR_api_key: ${{ secrets.CLAIMS_API_KEY }} # used by claims-api only
     defaults:
       run:
         working-directory: deployments/${{ inputs.deployment }}
@@ -128,6 +131,31 @@ jobs:
         env:
           TFSTATE_RESOURCE_GROUP: ${{ vars.TFSTATE_RESOURCE_GROUP }}
           TFSTATE_STORAGE_ACCOUNT: ${{ vars.TFSTATE_STORAGE_ACCOUNT }}
+
+      # Deployments that run an app from apps/ need its image in the registry first.
+      - name: Check for an app image
+        id: app
+        run: |
+          if [ -f "$GITHUB_WORKSPACE/apps/${{ inputs.deployment }}/Dockerfile" ]; then
+            echo "image=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        if: steps.app.outputs.image == 'true'
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Publish the app image
+        if: steps.app.outputs.image == 'true'
+        run: |
+          group=$(sed -nE 's/^resource_group_name *= *"([^"]+)".*/\1/p' "$VAR_FILE")
+          registry=$(az acr list --resource-group "$group" --query '[0].name' --output tsv)
+          [ -n "$registry" ] || { echo "::error::No container registry in $group. Apply the bootstrap again."; exit 1; }
+          az acr login --name "$registry"
+          cd "$GITHUB_WORKSPACE"
+          .github/scripts/publish-image.sh "${{ inputs.deployment }}" "$registry.azurecr.io"
 
       - name: terraform init
         run: |
