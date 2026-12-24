@@ -51,6 +51,8 @@ flowchart LR
 | `id-iactest-deploy-prod` | container `tfstate-prod` | Storage Blob Data Contributor | Read/write/lock prod state |
 | `id-iactest-plan` | `rg-iactest-dev`, `rg-iactest-prod` | `iactest-terraform-plan` (custom: `*/read` plus the list actions azurerm needs) | `terraform plan` on PRs |
 | `id-iactest-plan` | containers `tfstate-dev`, `tfstate-prod` | Storage Blob Data Contributor | Read state and take the plan lock |
+| `id-iactest-app-<env>` | registry `criactest<env>…` | AcrPull | The apps in `apps/` pull their images |
+| `id-iactest-app-<env>` | `rg-iactest-<env>` | Storage Blob Data Contributor | `policy-renewals` writes its reports |
 | Bootstrap operator | container `tfstate-bootstrap` | Storage Blob Data Contributor | Move bootstrap state off the local disk |
 | `grp-iactest-dev-readers` | `rg-iactest-dev` | Reader | People: view dev |
 | `grp-iactest-dev-contributors` | `rg-iactest-dev` | Contributor | People: hands-on dev |
@@ -100,12 +102,13 @@ Pipeline identities only have rights on their resource group, so they **cannot**
 
 ```bash
 for ns in Microsoft.ManagedIdentity Microsoft.Storage Microsoft.Network \
-          Microsoft.Web Microsoft.OperationalInsights Microsoft.Insights; do
+          Microsoft.Web Microsoft.OperationalInsights Microsoft.Insights \
+          Microsoft.ContainerRegistry Microsoft.App Microsoft.DBforPostgreSQL Microsoft.Cdn; do
   az provider register --namespace "$ns"
 done
 
 # Wait until all of them show "Registered"
-az provider list --query "[?contains('Microsoft.ManagedIdentity Microsoft.Storage Microsoft.Network Microsoft.Web Microsoft.OperationalInsights Microsoft.Insights', namespace)].{ns:namespace, state:registrationState}" -o table
+az provider list --query "[?contains('Microsoft.ManagedIdentity Microsoft.Storage Microsoft.Network Microsoft.Web Microsoft.OperationalInsights Microsoft.Insights Microsoft.ContainerRegistry Microsoft.App Microsoft.DBforPostgreSQL Microsoft.Cdn', namespace)].{ns:namespace, state:registrationState}" -o table
 ```
 
 When you add a deployment that uses a new service (for example Key Vault or SQL), register its namespace here first.
@@ -186,7 +189,11 @@ That sets the following (these are identifiers, **not secrets**, so they are Git
 | Environment `dev` | `AZURE_CLIENT_ID` | client ID of `id-iactest-deploy-dev` |
 | Environment `prod` | `AZURE_CLIENT_ID` | client ID of `id-iactest-deploy-prod` |
 
-**No GitHub secrets are needed.**
+**Azure sign-in needs no GitHub secrets.** The one secret is the key for the demo claims API, set per environment:
+
+```bash
+openssl rand -hex 32 | gh secret set CLAIMS_API_KEY --env dev
+```
 
 ### Step 7: Protect the default branch
 
@@ -204,6 +211,8 @@ Check `deployments/*/environments/{dev,prod}.tfvars`:
 
 - `resource_group_name` must match the bootstrap output `workload_resource_groups`.
 - `network`: set `address_space` to ranges from your IP plan.
+- `claims-api`: set `address_space` as well. It has its own VNet.
+- `global-traffic`: set the host names after the apps exist ([multi-cloud-dr.md](multi-cloud-dr.md#first-time-order)).
 - `web-app` / `storage-account`: review the SKUs and replication settings.
 
 ### Step 9: Verify end to end

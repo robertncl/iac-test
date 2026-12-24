@@ -1,0 +1,4 @@
+# Copy to <environment>.tfvars (git-ignored) and pass it with -var-file.
+environment       = "dev"
+region            = "ap-southeast-1"
+github_repository = "robertncl/iac-test"

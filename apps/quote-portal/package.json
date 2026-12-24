@@ -1,0 +1,11 @@
+{
+  "name": "quote-portal",
+  "private": true,
+  "description": "Demo customer web app: instant motor and home insurance quotes",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test"
+  }
+}

@@ -2,6 +2,8 @@
 
 This document explains **how the pipeline and people get access to Azure**, why it is built this way, and how the whole setup is automated so that **no secret is ever created, stored, rotated or leaked**.
 
+> **One exception:** the demo claims API uses a shared key (`CLAIMS_API_KEY`, a GitHub environment secret). It is an application key and gives no access to Azure. It is stored in the Terraform state of `claims-api`. The Alibaba Cloud copy also has a database password in its state, see [multi-cloud-dr.md](multi-cloud-dr.md).
+
 For the step-by-step setup, see [azure-permissions-setup.md](azure-permissions-setup.md).
 
 ---

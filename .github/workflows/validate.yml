@@ -1,0 +1,92 @@
+# Checks that need no cloud access: app tests, a local failover, and Terraform tests with mocked providers.
+name: validate
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - run: .github/scripts/check-versions.sh "$(git merge-base "${{ github.event.pull_request.base.sha }}" HEAD)"
+
+  portal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm test
+        working-directory: apps/quote-portal
+
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [claims-api, policy-renewals]
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_USER: claims, POSTGRES_PASSWORD: ci-only, POSTGRES_DB: claims }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U claims" --health-interval 2s --health-retries 30
+    env: { DB_HOST: 127.0.0.1, DB_USER: claims, DB_PASSWORD: ci-only, DB_SSLMODE: disable }
+    defaults:
+      run:
+        working-directory: apps/${{ matrix.app }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest
+
+  failover:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: docker compose -f apps/docker-compose.yml up --build --detach
+      - run: apps/smoke-test.sh
+      - if: failure()
+        run: docker compose -f apps/docker-compose.yml logs
+
+  terraform:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        dir:
+          - bootstrap
+          - deployments/quote-portal
+          - deployments/claims-api
+          - deployments/policy-renewals
+          - deployments/global-traffic
+          - alicloud/bootstrap
+          - alicloud/deployments/quote-portal
+          - alicloud/deployments/claims-api
+          - alicloud/deployments/policy-renewals
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
+        with:
+          terraform_version: "1.12.2"
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false -input=false
+        working-directory: ${{ matrix.dir }}
+      - run: terraform validate
+        working-directory: ${{ matrix.dir }}
+      - run: terraform test
+        working-directory: ${{ matrix.dir }}

@@ -33,7 +33,7 @@ resource "azurerm_role_assignment" "deploy_state" {
 #
 # Built-in "Reader" is not enough for `terraform plan`: the azurerm provider
 # calls a few POST "list" actions while refreshing resources (storage account
-# keys, App Service settings). This custom role is Reader plus those actions.
+# keys, App Service settings, Container Apps secrets). This custom role is Reader plus those actions.
 resource "azurerm_role_definition" "terraform_plan" {
   name        = "${var.project}-terraform-plan"
   scope       = "/subscriptions/${var.subscription_id}"
@@ -45,6 +45,9 @@ resource "azurerm_role_definition" "terraform_plan" {
       "Microsoft.Storage/storageAccounts/listKeys/action",
       "Microsoft.Web/sites/config/list/action",
       "Microsoft.Web/sites/slots/config/list/action",
+      "Microsoft.App/containerApps/listSecrets/action",
+      "Microsoft.App/jobs/listSecrets/action",
+      "Microsoft.OperationalInsights/workspaces/sharedKeys/action",
     ]
     not_actions = []
   }
